@@ -779,6 +779,52 @@ bool InterCopyContext::lookupUserdata() const
 
 // #################################################################################################
 
+// The keeper copy of a clonable full userdata owns whatever its __lanesclone acquired (a reference count, a resource...).
+// Give it a minimal metatable carrying the original __gc, so that this is released when the keeper drops the value.
+// Only a C __gc without upvalues can be carried over to a keeper state. __name is copied too, and the metatable is
+// registered under that name in the keeper, so that a __gc that uses luaL_checkudata() works there as well.
+static void SetKeeperCloneMetatable(lua_State* const L1_, StackIndex const mt_, lua_State* const L2_)
+{
+    STACK_CHECK_START_REL(L1_, 0);
+    STACK_CHECK_START_REL(L2_, 0);                                                                 //                                                L2: ... u
+    LuaType const _gcType{ luaW_getfield(L1_, mt_, "__gc") };                                      // L1: ... __gc
+    lua_CFunction const _gc{ (_gcType == LuaType::FUNCTION) ? lua_tocfunction(L1_, kIdxTop) : nullptr };
+    bool const _hasUpvalues{ _gc && lua_getupvalue(L1_, kIdxTop, 1) != nullptr };                  // L1: ... __gc [upv]
+    lua_pop(L1_, _hasUpvalues ? 2 : 1);                                                            // L1: ...
+    if (_gc == nullptr || _hasUpvalues) {
+        STACK_CHECK(L1_, 0);
+        return; // nothing we can call from a keeper state
+    }
+    bool _registered{ false };
+    if (luaW_getfield(L1_, mt_, "__name") == LuaType::STRING) {                                    // L1: ... __name
+        std::string_view const _name{ luaW_tostring(L1_, kIdxTop) };
+        if (luaW_getfield(L2_, kIdxRegistry, _name) == LuaType::TABLE) {                           //                                                L2: ... u mt
+            _registered = true;
+        } else {
+            lua_pop(L2_, 1);                                                                       //                                                L2: ... u
+            lua_createtable(L2_, 0, 2);                                                            //                                                L2: ... u mt
+            luaW_pushstring(L2_, _name);                                                           //                                                L2: ... u mt name
+            lua_setfield(L2_, -2, "__name");                                                       //                                                L2: ... u mt
+            lua_pushcfunction(L2_, _gc);                                                           //                                                L2: ... u mt __gc
+            lua_setfield(L2_, -2, "__gc");                                                         //                                                L2: ... u mt
+            lua_pushvalue(L2_, -1);                                                                //                                                L2: ... u mt mt
+            lua_setfield(L2_, LUA_REGISTRYINDEX, _name.data());                                    //                                                L2: ... u mt
+            _registered = true;
+        }
+    }
+    lua_pop(L1_, 1);                                                                               // L1: ...
+    if (!_registered) {
+        lua_createtable(L2_, 0, 1);                                                                //                                                L2: ... u mt
+        lua_pushcfunction(L2_, _gc);                                                               //                                                L2: ... u mt __gc
+        lua_setfield(L2_, -2, "__gc");                                                             //                                                L2: ... u mt
+    }
+    lua_setmetatable(L2_, -2);                                                                     //                                                L2: ... u
+    STACK_CHECK(L2_, 0);
+    STACK_CHECK(L1_, 0);
+}
+
+// #################################################################################################
+
 [[nodiscard]]
 bool InterCopyContext::tryCopyClonable() const
 {
@@ -871,6 +917,13 @@ bool InterCopyContext::tryCopyClonable() const
         lua_pushinteger(L1, static_cast<lua_Integer>(userdata_size));                              // L1: ... mt __lanesclone clone source size
         lua_call(L1, 3, 0);                                                                        // L1: ... mt
         STACK_CHECK(L1, 1);
+        if (LookupMode::ToKeeper == mode) {
+            // only now is the keeper copy initialized: it must release what __lanesclone acquired when the keeper drops it.
+            // (setting the metatable earlier would finalize uninitialized memory if an error is raised in between)
+            lua_getupvalue(L2, -1, 2);                                                             //                                                L2: ... userdata_clone_sentinel u
+            SetKeeperCloneMetatable(L1, _mt, L2);                                                  //                                                L2: ... userdata_clone_sentinel u
+            lua_pop(L2, 1);                                                                        //                                                L2: ... userdata_clone_sentinel
+        }
     }
 
     STACK_CHECK(L2, 1);

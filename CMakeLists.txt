@@ -130,3 +130,80 @@ INSTALL (FILES src/lanes.lua DESTINATION ${INSTALL_LMOD})
 INSTALL (FILES ABOUT BUGS COPYRIGHT CHANGES README TODO DESTINATION ${INSTALL_DATA}/misc)
 INSTALL (DIRECTORY docs/ DESTINATION ${INSTALL_DATA})
 INSTALL (DIRECTORY tests DESTINATION ${INSTALL_DATA})
+
+# ------------------------------------------------------------------------------
+# Unit tests (Catch2, unit_tests/): cmake -DLANES_BUILD_TESTS=ON, then ctest
+option(LANES_BUILD_TESTS "Build the Catch2 unit tests (unit_tests/)" OFF)
+if(LANES_BUILD_TESTS)
+  # the test sources include "lanes/src/...": the parent of this directory goes
+  # on the include path, so the clone must sit in a directory named "lanes"
+  get_filename_component(_lanes_dir_name ${CMAKE_CURRENT_SOURCE_DIR} NAME)
+  if(NOT _lanes_dir_name STREQUAL "lanes")
+    message(FATAL_ERROR "LANES_BUILD_TESTS needs the source directory to be "
+      "named 'lanes' (it is '${_lanes_dir_name}')")
+  endif()
+  get_filename_component(_lanes_parent_dir ${CMAKE_CURRENT_SOURCE_DIR} DIRECTORY)
+
+  # deep_userdata_example: test module required by lanes and by the scripted
+  # tests (deep_tests.cpp also compiles it into the executable)
+  add_library(deep_userdata_example MODULE
+    deep_userdata_example/deep_userdata_example.cpp src/compat.cpp src/deep.cpp)
+  target_include_directories(deep_userdata_example PRIVATE ${_lanes_parent_dir})
+  target_compile_definitions(deep_userdata_example PRIVATE
+    _CRT_SECURE_NO_WARNINGS _WINDLL NDEBUG)
+  set_target_properties(deep_userdata_example PROPERTIES
+    PREFIX ""
+    CXX_STANDARD ${CMAKE_CXX_STANDARD}
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
+  if(WIN32)
+    target_link_libraries(deep_userdata_example PRIVATE ${LUA_LIBRARY})
+  endif()
+
+  file(GLOB _lanes_test_src CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/*.cpp)
+  add_executable(UnitTests ${_lanes_test_src} src/deep.cpp src/compat.cpp)
+  target_include_directories(UnitTests PRIVATE ${_lanes_parent_dir})
+  target_compile_definitions(UnitTests PRIVATE _CRT_SECURE_NO_WARNINGS NDEBUG)
+  set_target_properties(UnitTests PROPERTIES
+    CXX_STANDARD ${CMAKE_CXX_STANDARD}
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    ENABLE_EXPORTS ON)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM")
+    foreach(_t UnitTests deep_userdata_example)
+      target_compile_options(${_t} PRIVATE
+        -Wno-invalid-noreturn
+        -Wno-ignored-attributes)
+    endforeach()
+  endif()
+  if(WIN32)
+    target_link_libraries(UnitTests PRIVATE ${LUA_LIBRARY})
+  else()
+    target_link_libraries(UnitTests PRIVATE ${LUA_LIBRARY} ${LIBS}
+      ${CMAKE_DL_LIBS} m)
+  endif()
+
+  # the tests look for unit_tests/scripts and tests/ relative to the working
+  # directory, require "lanes" from src/ and the binary modules from the build
+  # tree
+  enable_testing()
+  function(lanes_add_unit_test _name)
+    add_test(NAME ${_name}
+      COMMAND ${CMAKE_COMMAND} -E env
+        "LUA_PATH=./src/?.lua$<SEMICOLON>./tests/?.lua"
+        "LUA_CPATH=$<TARGET_FILE_DIR:lanes_core>/?$<TARGET_FILE_SUFFIX:lanes_core>$<SEMICOLON>$<TARGET_FILE_DIR:deep_userdata_example>/?$<TARGET_FILE_SUFFIX:deep_userdata_example>"
+        $<TARGET_FILE:UnitTests> --rng-seed 0 ${ARGN}
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    if(WIN32)
+      # lua.dll lives next to the binary modules of the installation
+      set_tests_properties(${_name} PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:${LIBLUA_INSTALLDIR}/lib/lua/${liblua_VERSION_MAJOR}.${liblua_VERSION_MINOR}")
+    endif()
+  endfunction()
+  # the whole suite, and the keeper tests of the OneLuaPro fork on their own
+  lanes_add_unit_test(lanes_unit_tests)
+  lanes_add_unit_test(lanes_keeper_clones "misc.clonable_userdata.*")
+  add_dependencies(UnitTests lanes_core deep_userdata_example)
+endif()
+# ------------------------------------------------------------------------------

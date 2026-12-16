@@ -31,6 +31,15 @@ enum class [[nodiscard]] InterCopyOneResult
 
 // #################################################################################################
 
+// linda:receive() releases the keeper copies of the clonable full userdata it takes out of the keeper right away
+// the list of keeper copies collected during the transfer is stored in the keeper registry under this key
+// (arbitrary unique value: first 64 bits of sha256 of string "kKeeperReceivedClonesRegKey")
+static constexpr RegistryUniqueKey kKeeperReceivedClonesRegKey{ 0xAFE1FF5B2A282B05ull };
+void BeginReceivedKeeperClones(lua_State* K_);
+void EndReceivedKeeperClones(lua_State* K_, bool release_);
+
+// #################################################################################################
+
 DECLARE_UNIQUE_TYPE(CacheIndex, StackIndex);
 DECLARE_UNIQUE_TYPE(SourceIndex, StackIndex);
 class InterCopyContext final

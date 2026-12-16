@@ -191,6 +191,9 @@ struct MyClonableUserdata
     lua_Integer val;
 };
 
+// number of live clonable userdata in all states (including keeper copies), for leak tests
+static std::atomic<lua_Integer> s_clonable_count{ 0 };
+
 // #################################################################################################
 
 [[nodiscard]]
@@ -251,6 +254,8 @@ static int clonable_tostring(lua_State* const L_)
 static int clonable_gc(lua_State* const L_)
 {
     [[maybe_unused]] MyClonableUserdata* _self = static_cast<MyClonableUserdata*>(lua_touserdata(L_, 1));
+    s_clonable_count.fetch_sub(1, std::memory_order_relaxed);
+    _self->val = -1; // poison, so that a test can see when a finalized object is still in use
     if (lua_getiuservalue(L_, kIdxTop, UserValueIndex{ 1 }) == LUA_TFUNCTION) {
         lua_call(L_, 0, 0);
     }
@@ -271,6 +276,7 @@ static int clonable_lanesclone(lua_State* const L_)
             auto const _len{ static_cast<size_t>(lua_tointeger(L_, 3)) }; // make 32-bits builds happy
             assert(_len == sizeof(MyClonableUserdata));
             *_self = *_from;
+            s_clonable_count.fetch_add(1, std::memory_order_relaxed);
         }
         return 0;
 
@@ -298,8 +304,19 @@ static luaL_Reg const clonable_mt[] = {
 int luaD_new_clonable(lua_State* L)
 {
     UserValueCount const _nuv{ static_cast<int>(luaL_optinteger(L, 1, 1)) };
-    lua_newuserdatauv(L, sizeof(MyClonableUserdata), _nuv);
+    MyClonableUserdata* const _self{ static_cast<MyClonableUserdata*>(lua_newuserdatauv(L, sizeof(MyClonableUserdata), _nuv)) };
+    _self->val = 0;
+    s_clonable_count.fetch_add(1, std::memory_order_relaxed);
     luaW_setmetatable(L, "clonable");
+    return 1;
+}
+
+// #################################################################################################
+
+[[nodiscard]]
+static int luaD_get_clonable_count(lua_State* const L_)
+{
+    lua_pushinteger(L_, s_clonable_count.load(std::memory_order_relaxed));
     return 1;
 }
 
@@ -309,6 +326,7 @@ int luaD_new_clonable(lua_State* L)
 static luaL_Reg const deep_module[] = {
     { "get_deep_count", luaD_get_deep_count },
     { "new_deep", luaD_new_deep },
+    { "get_clonable_count", luaD_get_clonable_count },
     { "new_clonable", luaD_new_clonable },
     { nullptr, nullptr }
 };

@@ -54,7 +54,13 @@ static int table_lookup_sentinel(lua_State* const L_)
 
 // #################################################################################################
 
+// during a copy to a keeper, the cache table holds the index of the value being copied under this key
+// (arbitrary unique value: first 64 bits of sha256 of string "kKeeperCopyValueIndex")
+static constexpr UniqueKey kKeeperCopyValueIndex{ 0x94863D31B9432ECFull };
+
 // function sentinel used to transfer cloned full userdata from/to keeper states
+// upvalues: the fqn of the metatable, the keeper copy of the userdata, and the index of the value of linda:send() or linda:set() that
+// references the keeper copy, or false if several of those values reference it (same userdata passed twice in a single call)
 [[nodiscard]]
 static int userdata_clone_sentinel(lua_State* const L_)
 {
@@ -825,6 +831,77 @@ static void SetKeeperCloneMetatable(lua_State* const L1_, StackIndex const mt_, 
 
 // #################################################################################################
 
+// K_: ... userdata_clone_sentinel(at sentinel_i_) ...
+// if linda:receive() is collecting the keeper copies it takes out (see BeginReceivedKeeperClones()), and if this keeper copy is
+// referenced by the received value only, add it to the list
+static void RecordReceivedKeeperClone(lua_State* const K_, StackIndex const sentinel_i_)
+{
+    STACK_CHECK_START_REL(K_, 0);
+    STACK_GROW(K_, 3);
+    kKeeperReceivedClonesRegKey.pushValue(K_);                                                     // K_: ... list|nil
+    if (lua_istable(K_, -1)) {
+        lua_getupvalue(K_, sentinel_i_, 3);                                                        // K_: ... list index|false
+        bool const _once{ lua_toboolean(K_, -1) != 0 };                                            // false: also referenced by another value in the keeper
+        lua_pop(K_, 1);                                                                            // K_: ... list
+        if (_once) {
+            lua_getupvalue(K_, sentinel_i_, 2);                                                    // K_: ... list u
+            lua_rawseti(K_, -2, static_cast<lua_Integer>(lua_rawlen(K_, -2)) + 1);                 // K_: ... list
+        }
+    }
+    lua_pop(K_, 1);                                                                                // K_: ...
+    STACK_CHECK(K_, 0);
+}
+
+// #################################################################################################
+
+// called by linda:receive() before the received values are copied out of the keeper
+void BeginReceivedKeeperClones(lua_State* const K_)
+{
+    STACK_CHECK_START_REL(K_, 0);
+    STACK_GROW(K_, 2);
+    kKeeperReceivedClonesRegKey.setValue(K_, [](lua_State* L_) { lua_newtable(L_); });
+    STACK_CHECK(K_, 0);
+}
+
+// #################################################################################################
+
+// called by linda:receive() after the received values were copied out of the keeper (release_ is true only if that succeeded)
+// the keeper copies of clonable full userdata that were taken out are finalized right away instead of waiting for the keeper GC
+// metatable first removed, then __gc called: the copy is finalized exactly once, even if __gc raises an error
+void EndReceivedKeeperClones(lua_State* const K_, bool const release_)
+{
+    STACK_CHECK_START_REL(K_, 0);
+    STACK_GROW(K_, 4);
+    kKeeperReceivedClonesRegKey.pushValue(K_);                                                     // K_: list|nil
+    kKeeperReceivedClonesRegKey.setValue(K_, [](lua_State* L_) { lua_pushnil(L_); });              // K_: list|nil
+    if (release_ && lua_istable(K_, -1)) {
+        auto const _count{ static_cast<lua_Integer>(lua_rawlen(K_, -1)) };
+        for (lua_Integer _i{ 1 }; _i <= _count; ++_i) {
+            lua_rawgeti(K_, -1, _i);                                                               // K_: list u
+            if (lua_getmetatable(K_, -1)) {                                                        // K_: list u mt
+                LuaType const _gcType{ luaW_getfield(K_, kIdxTop, "__gc") };                       // K_: list u mt __gc
+                lua_remove(K_, -2);                                                                // K_: list u __gc
+                lua_pushnil(K_);                                                                   // K_: list u __gc nil
+                lua_setmetatable(K_, -3);                                                          // K_: list u __gc
+                if (_gcType == LuaType::FUNCTION) {
+                    lua_insert(K_, -2);                                                            // K_: list __gc u
+                    if (lua_pcall(K_, 1, 0, 0) != LUA_OK) {                                        // K_: list err?
+                        lua_pop(K_, 1);                                                            // K_: list
+                    }
+                } else {
+                    lua_pop(K_, 2);                                                                // K_: list
+                }
+            } else {
+                lua_pop(K_, 1);                                                                    // K_: list
+            }
+        }
+    }
+    lua_pop(K_, 1);                                                                                // K_:
+    STACK_CHECK(K_, 0);
+}
+
+// #################################################################################################
+
 [[nodiscard]]
 bool InterCopyContext::tryCopyClonable() const
 {
@@ -837,6 +914,19 @@ bool InterCopyContext::tryCopyClonable() const
     // Check if the source was already cloned during this copy
     lua_pushlightuserdata(L2, _source);                                                            //                                                L2: ... source
     if (luaW_rawget(L2, L2_cache_i) != LuaType::NIL) {                                             //                                                L2: ... clone?
+        if (LookupMode::ToKeeper == mode && lua_tocfunction(L2, -1) == userdata_clone_sentinel) {
+            // if the keeper copy is now referenced by two values of the same call, they can be taken out separately:
+            // linda:receive() must then not release it when one of them is taken out
+            lua_getupvalue(L2, -1, 3);                                                             //                                                L2: ... userdata_clone_sentinel index
+            kKeeperCopyValueIndex.pushKey(L2);                                                     //                                                L2: ... userdata_clone_sentinel index key
+            lua_rawget(L2, L2_cache_i);                                                            //                                                L2: ... userdata_clone_sentinel index current
+            bool const _sameValue{ lua_rawequal(L2, -1, -2) != 0 };
+            lua_pop(L2, 2);                                                                        //                                                L2: ... userdata_clone_sentinel
+            if (!_sameValue) {
+                lua_pushboolean(L2, 0);                                                            //                                                L2: ... userdata_clone_sentinel false
+                lua_setupvalue(L2, -2, 3);                                                         //                                                L2: ... userdata_clone_sentinel
+            }
+        }
         STACK_CHECK(L2, 1);
         return true;
     } else {
@@ -875,11 +965,13 @@ bool InterCopyContext::tryCopyClonable() const
 
         if (LookupMode::ToKeeper == mode) {                                                        //                                                L2: ... u sentinel
             LUA_ASSERT(L1, lua_tocfunction(L2, -1) == table_lookup_sentinel);
-            // we want to create a new closure with a 'clone sentinel' function, where the upvalues are the userdata and the metatable fqn
+            // we want to create a new closure with a 'clone sentinel' function, where the upvalues are the metatable fqn, the userdata, and the value index
             lua_getupvalue(L2, -1, 1);                                                             //                                                L2: ... u sentinel fqn
             lua_remove(L2, -2);                                                                    //                                                L2: ... u fqn
             lua_insert(L2, -2);                                                                    //                                                L2: ... fqn u
-            lua_pushcclosure(L2, userdata_clone_sentinel, 2);                                      //                                                L2: ... userdata_clone_sentinel
+            kKeeperCopyValueIndex.pushKey(L2);                                                     //                                                L2: ... fqn u key
+            lua_rawget(L2, L2_cache_i);                                                            //                                                L2: ... fqn u index
+            lua_pushcclosure(L2, userdata_clone_sentinel, 3);                                      //                                                L2: ... userdata_clone_sentinel
         } else { // from keeper or direct                                                          //                                                L2: ... u mt
             LUA_ASSERT(L1, lua_istable(L2, -1));
             lua_setmetatable(L2, -2);                                                              //                                                L2: ... u
@@ -1012,7 +1104,7 @@ bool InterCopyContext::interCopyFunction() const
         }
         lua_pop(L2, 1);                                                                            //                                                L2: ...
 
-        // userdata_clone_sentinel has 2 upvalues: the fqn of its metatable, and the userdata itself
+        // userdata_clone_sentinel has 3 upvalues: the fqn of its metatable, the userdata itself, and the value index (or false)
         bool const _found{ lookupTable() };                                                        //                                                L2: ... mt?
         if (!_found) {
             STACK_CHECK(L2, 0);
@@ -1068,6 +1160,8 @@ bool InterCopyContext::interCopyFunction() const
         lua_pushinteger(L2, static_cast<lua_Integer>(_userdata_size));                             //                                                L2: ... u __lanesclone clone source size
         // clone:__lanesclone(dest, source, size)
         lua_call(L2, 3, 0);                                                                        //                                                L2: ... u
+        // during linda:receive(), remember the keeper copy, so that the keeper can release it once the whole transfer succeeded
+        RecordReceivedKeeperClone(L1, StackIndex{ L1_i.value() });
     } else { // regular function
         DEBUGSPEW_CODE(DebugSpew(U) << "FUNCTION " << name << std::endl);
         DEBUGSPEW_CODE(DebugSpewIndentScope _scope{ U });
@@ -1490,6 +1584,12 @@ InterCopyResult InterCopyContext::interCopy(int const n_) const
             _c.name = _tmpBuf;
         }
         _c.L1_i = SourceIndex{ _i.value() };
+        if (LookupMode::ToKeeper == mode) {
+            // clonable keeper copies remember which value references them, see tryCopyClonable()
+            kKeeperCopyValueIndex.pushKey(L2);                                                     //                                                L2: ... cache {}n key
+            lua_pushinteger(L2, _j.value());                                                       //                                                L2: ... cache {}n key j
+            lua_rawset(L2, _c.L2_cache_i);                                                         //                                                L2: ... cache {}n
+        }
         _copyok = _c.interCopyOne();                                                               //                                                L2: ... cache {}n
         if (_copyok != InterCopyResult::Success) {
             break;

@@ -797,15 +797,25 @@ KeeperCallResult keeper_call(KeeperState const K_, keeper_api_t const func_, lua
     ) {                                                                                            // L: ... args...                                  K_: func_ linda args...
         lua_call(K_, 1 + _args, LUA_MULTRET);                                                      // L: ... args...                                  K_: result...
         int const _retvals{ lua_gettop(K_) - _top_K };
+        // values taken out by linda:receive() are no longer referenced by the keeper once they are copied:
+        // the keeper copies of clonable full userdata are released right after the transfer, not when the keeper GC runs
+        bool const _releaseClones{ (_retvals > 0) && (func_ == KEEPER_API(receive) || func_ == KEEPER_API(receive_batched)) };
+        if (_releaseClones) {
+            BeginReceivedKeeperClones(K_);
+        }
         // note that this can raise a lua error while the keeper state (and its mutex) is acquired
         // this may interrupt a lane, causing the destruction of the underlying OS thread
         // after this, another lane making use of this keeper can get an error code from the mutex-locking function
         // when attempting to grab the mutex again (WINVER <= 0x400 does this, but locks just fine, I don't know about pthread)
+        // (if that happens, the list of received keeper copies stays in the keeper registry until the next linda:receive() replaces it, and the keeper GC releases them)
         if (
             (_retvals == 0) ||
             (InterCopyContext{ linda_->U, DestState{ L_ }, SourceState{ K_.value() }, {}, {}, {}, LookupMode::FromKeeper, {} }.interMove(_retvals) == InterCopyResult::Success)
         ) {                                                                                        // L: ... args... result...                        K_: result...
             _result.emplace(_retvals);
+        }
+        if (_releaseClones) {
+            EndReceivedKeeperClones(K_, _result.has_value());
         }
     }
     // whatever happens, restore the stack to where it was at the origin

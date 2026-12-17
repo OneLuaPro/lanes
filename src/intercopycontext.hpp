@@ -117,3 +117,13 @@ class InterCopyContext final
     [[nodiscard]]
     InterCopyResult interMove(int n_) const;
 };
+
+// #################################################################################################
+
+// Moves the n_ values on top of the stack of from_ to to_, like interMove(), for a source state where no protected call is
+// running (the state of a lane that has returned, yielded, or failed to require a module). InterCopyContext raises most of its
+// errors in the source state, where they would abort the process. Therefore the transfer runs inside a protected call made on
+// pcallState_, which is from_ itself, or the master state of from_ if from_ is a coroutine that cannot run a protected call.
+// Returns true on success. On failure the n_ values are removed from from_, and an error message is pushed on to_.
+[[nodiscard]]
+bool InterMoveProtected(Universe* U_, lua_State* pcallState_, SourceState from_, DestState to_, int n_);

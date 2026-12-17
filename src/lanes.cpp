@@ -336,8 +336,10 @@ namespace {
                         LuaError const _rc{ lua_pcall(L2_, 1, 1, 0) };                             // L_: [fixed] args... n "modname"                L2: ret/errcode
                         if (_rc != LuaError::OK) {
                             // propagate error to main state if any
-                            InterCopyContext _c{ U_, DestState{ L_ }, SourceState{ L2_ }, {}, {}, {}, {}, {} };
-                            std::ignore = _c.interMove(1);                                         // L_: [fixed] args... n "modname" error          L2:
+                            // (protected: no protected call runs in L2 here, an error raised there by the transfer would abort the process)
+                            if (!InterMoveProtected(U_, L2_, SourceState{ L2_ }, DestState{ L_ }, 1)) { // L_: [fixed] args... n "modname" error          L2:
+                                raise_luaL_error(L_, "cannot transfer the error raised by require '%s': %s", _name.data(), lua_tostring(L_, -1));
+                            }
                             raise_lua_error(L_);
                         }
                         // here the module was successfully required                               // L_: [fixed] args... n "modname"                L2: ret

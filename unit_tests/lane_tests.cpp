@@ -459,6 +459,7 @@ MAKE_TEST_CASE(lane, tasking_error, AssertNoLuaError)
 MAKE_TEST_CASE(lane, tasking_join_test, AssertNoLuaError)
 MAKE_TEST_CASE(lane, tasking_send_receive_code, AssertNoLuaError)
 MAKE_TEST_CASE(lane, stdlib_naming, AssertNoLuaError)
+MAKE_TEST_CASE(lane, transfer_errors_to_caller, AssertNoLuaError)
 MAKE_TEST_CASE(coro, cancelling_suspended, AssertNoLuaError)
 MAKE_TEST_CASE_54(coro, collect_yielded_lane, AssertNoLuaError)
 #if LUAJIT_FLAVOR() == 0

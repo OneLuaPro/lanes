@@ -169,9 +169,9 @@ LUAG_FUNC(lane_resume)
     _lane->resetResultsStorage(L_, kIdxSelf);
 
     // to retrieve the yielded value of the coroutine on our stack
-    InterCopyContext _cin{ _lane->U, DestState{ L_ }, SourceState{ _L2 }, {}, {}, {}, {}, {} };
-    if (_cin.interMove(_nresults) != InterCopyResult::Success) {                                   // L_: self args... results...                    _L2:
-        raise_luaL_error(L_, "Failed to retrieve yielded values");
+    // (protected: the coroutine is suspended, an error raised there by the transfer would abort the process)
+    if (!InterMoveProtected(_lane->U, _lane->S, SourceState{ _L2 }, DestState{ L_ }, _nresults)) { // L_: self args... results...                    _L2:
+        raise_luaL_error(L_, "Failed to retrieve yielded values: %s", lua_tostring(L_, -1));
     }
 
     // to send our args on the coroutine stack
@@ -1331,12 +1331,13 @@ int Lane::storeResults(lua_State* const L_)
     case Lane::Suspended: // got yielded values
     case Lane::Done: // got regular return values
         {
-            InterCopyResult const _r{ InterCopyContext{ U, DestState{ L_ }, SourceState{ L }, {}, {}, {}, {}, {} }.interMove(nresults) };
-            lua_settop(L, 0);                                                                      // L_: lane ... {uv} results                      L:
+            // protected: the lane body has ended, an error raised in L by the transfer would abort the process
+            bool const _moved{ InterMoveProtected(U, S, SourceState{ L }, DestState{ L_ }, nresults) };
+            lua_settop(L, 0);                                                                      // L_: lane ... {uv} results|"error"              L:
             _stored = nresults;
             nresults = 0;
-            if (_r != InterCopyResult::Success) {
-                raise_luaL_error(L_, "Tried to copy unsupported types");
+            if (!_moved) {
+                raise_luaL_error(L_, "%s", lua_tostring(L_, -1));
             }
             for (int _i = _stored; _i > 0; --_i) {
                 // pop the last element of the stack, to store it in the uservalue at its proper index

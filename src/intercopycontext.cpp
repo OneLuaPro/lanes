@@ -1621,3 +1621,64 @@ InterCopyResult InterCopyContext::interMove(int const n_) const
     lua_pop(L1, n_);
     return _ret;
 }
+
+// #################################################################################################
+
+[[nodiscard]]
+bool InterMoveProtected(Universe* const U_, lua_State* const pcallState_, SourceState const from_, DestState const to_, int const n_)
+{
+    if (n_ == 0) {
+        return true;
+    }
+    struct Transfer
+    {
+        Universe* const U;
+        DestState const to;
+        int const n;
+        InterCopyResult result;
+    };
+    // a light C function and a light userdata: nothing is allocated in pcallState_ before the protected call
+    static constexpr lua_CFunction kTransfer{
+        +[](lua_State* const S_) {
+            Transfer* const _t{ static_cast<Transfer*>(lua_touserdata(S_, 1)) };
+            _t->result = InterCopyContext{ _t->U, _t->to, SourceState{ S_ }, {}, {}, {}, {}, {} }.interMove(_t->n);
+            return 0;
+        }
+    };
+    Transfer _t{ U_, to_, n_, InterCopyResult::Error };
+    STACK_CHECK_START_REL(pcallState_, 0);
+    STACK_GROW(to_, 1);
+    if (!lua_checkstack(pcallState_, (pcallState_ == from_) ? 2 : n_ + 2)) {
+        lua_pop(from_, n_);
+        luaW_pushstring(to_, "not enough stack space to transfer the values");
+        return false;
+    }
+    lua_pushcfunction(pcallState_, kTransfer);                                                     // S: ... values? transfer()
+    lua_pushlightuserdata(pcallState_, &_t);                                                       // S: ... values? transfer() &_t
+    if (pcallState_ == from_) {
+        lua_insert(pcallState_, -(n_ + 2));                                                        // S: ... &_t values transfer()
+        lua_insert(pcallState_, -(n_ + 2));                                                        // S: ... transfer() &_t values
+    } else {
+        // from_ is a coroutine: bring its values over to its master state, where the protected call can run
+        lua_xmove(from_, pcallState_, n_);                                                         // S: ... transfer() &_t values               from_:
+    }
+    LuaError const _rc{ lua_pcall(pcallState_, n_ + 1, 0, 0) };                                    // S: ... err?
+    if (_rc != LuaError::OK) {
+        size_t _len{ 0 };
+        char const* const _msg{ lua_tolstring(pcallState_, -1, &_len) };
+        if (_msg) {
+            lua_pushlstring(to_, _msg, _len);                                                      // S: ... err                                 to_: ... "err"
+        } else {
+            luaW_pushstring(to_, "error object is a %s value", luaL_typename(pcallState_, -1));    // S: ... err                                 to_: ... "err"
+        }
+        lua_pop(pcallState_, 1);                                                                   // S: ...
+        STACK_CHECK(pcallState_, 0);
+        return false;
+    }
+    STACK_CHECK(pcallState_, 0);
+    if (_t.result != InterCopyResult::Success) {
+        luaW_pushstring(to_, "Tried to copy unsupported types");                                   // to_: ... "err"
+        return false;
+    }
+    return true;
+}

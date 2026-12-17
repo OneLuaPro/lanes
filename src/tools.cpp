@@ -187,7 +187,8 @@ static void update_lookup_entry(lua_State* const L_, StackIndex const ctxBase_, 
     // Also, nothing prevents any external module from exposing a given object under several names, so...
     // Therefore, when we encounter an object for which a name was previously registered, we need to select a single name
     // based on some sorting order so that we end up with the same name in all databases whatever order the table walk yielded
-    if (!_prevName.empty() && ((_prevName.size() < _newName.size()) || (_prevName <= _newName))) {
+    // the order must be total, else the kept name still depends on the walk order: shorter first, then lexical order
+    if (!_prevName.empty() && ((_prevName.size() < _newName.size()) || ((_prevName.size() == _newName.size()) && (_prevName <= _newName)))) {
         DEBUGSPEW_CODE(DebugSpew(_U) << luaW_typename(L_, StackIndex{ -3 }) << " '" << _newName << "' remains named '" << _prevName << "'" << std::endl);
         // the previous name is 'smaller' than the one we just generated: keep it!
         lua_pop(L_, 3);                                                                            // L_: ... {bfc} k
@@ -365,18 +366,58 @@ namespace tools {
         } else if (luaW_type(L_, _in_base) == LuaType::TABLE) {
             lua_newtable(L_);                                                                      // L_: {} {fqn}
             TableIndex _startDepth{ 0 };
+            // the name the module table had before this registration, if an earlier scan found it (for example through
+            // package.loaded, when the module was loaded before lanes.configure())
+            std::string _prevName;
+            bool _renamed{ false };
             if (!_name.empty()) {
                 STACK_CHECK(L_, 2);
+                lua_pushvalue(L_, _in_base);                                                       // L_: {} {fqn} t
+                lua_rawget(L_, _dbIdx);                                                            // L_: {} {fqn} name?
+                if (luaW_type(L_, kIdxTop) == LuaType::STRING) {
+                    _prevName = luaW_tostring(L_, kIdxTop);
+                }
+                lua_pop(L_, 1);                                                                    // L_: {} {fqn}
                 luaW_pushstring(L_, _name);                                                        // L_: {} {fqn} "name"
                 // generate a name, and if we already had one name, keep whichever is the shorter
                 lua_pushvalue(L_, _in_base);                                                       // L_: {} {fqn} "name" t
                 update_lookup_entry(L_, _dbIdx, _startDepth);                                      // L_: {} {fqn} "name"
                 // don't forget to store the name at the bottom of the fqn stack
                 lua_rawseti(L_, -2, ++_startDepth);                                                // L_: {} {fqn}
+                // did the module table get the registered name instead of the one it had?
+                if (!_prevName.empty()) {
+                    lua_pushvalue(L_, _in_base);                                                   // L_: {} {fqn} t
+                    lua_rawget(L_, _dbIdx);                                                        // L_: {} {fqn} name
+                    _renamed = (luaW_tostring(L_, kIdxTop) != _prevName);
+                    lua_pop(L_, 1);                                                                // L_: {} {fqn}
+                }
                 STACK_CHECK(L_, 2);
             }
             // retrieve the cache, create it if we haven't done it yet
             std::ignore = kLookupCacheRegKey.getSubTable(L_, NArr{ 0 }, NRec{ 0 });                // L_: {} {fqn} {cache}
+            if (_renamed) {
+                // An earlier scan already went through the module under its old name, so its tables are marked as visited and
+                // would not be scanned again: the module contents would keep names that a lane, which registers the module under
+                // its own name, never has. Mark the module table and the tables named after it (their name starts with the old
+                // name of the module) as not visited, so that the scan below renames what belongs to the module, the same way a
+                // fresh scan does. Tables that the module shares with others and that have a name of their own (a library table
+                // the module re-exports, for example) stay visited, so their contents keep their names.
+                DEBUGSPEW_CODE(DebugSpew(_U) << "module '" << _prevName << "' renamed '" << _name << "': rescan" << std::endl);
+                std::string const _prefix{ _prevName + "/" };
+                lua_pushvalue(L_, _in_base);                                                       // L_: {} {fqn} {cache} t
+                lua_pushnil(L_);                                                                   // L_: {} {fqn} {cache} t nil
+                lua_rawset(L_, -3);                                                                // L_: {} {fqn} {cache}
+                lua_pushnil(L_);                                                                   // L_: {} {fqn} {cache} nil
+                while (lua_next(L_, _dbIdx) != 0) {                                                // L_: {} {fqn} {cache} k v
+                    if (lua_istable(L_, kIdxTop) && (luaW_type(L_, StackIndex{ -2 }) == LuaType::STRING) && luaW_tostring(L_, StackIndex{ -2 }).starts_with(_prefix)) {
+                        lua_pushnil(L_);                                                           // L_: {} {fqn} {cache} k v nil
+                        lua_rawset(L_, -4);                                                        // L_: {} {fqn} {cache} k
+                    } else {
+                        lua_pop(L_, 1);                                                            // L_: {} {fqn} {cache} k
+                    }
+                }                                                                                  // L_: {} {fqn} {cache}
+                STACK_CHECK(L_, 3);
+            }
             // process everything we find in that table, filling in lookup data for all functions and tables we see there
             populate_lookup_table_recur(L_, _dbIdx, _in_base, _startDepth);
             lua_pop(L_, 3);                                                                        // L_:

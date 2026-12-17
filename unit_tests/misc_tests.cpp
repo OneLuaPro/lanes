@@ -199,4 +199,5 @@ TEST_CASE("misc.convert_max_attempts.is_respected")
         _runner.performTest(FileRunnerParam{ #DIR "/" #FILE, TestType::CONDITION }); \
     }
 
+MAKE_TEST_CASE(misc, lookup_names, AssertNoLuaError)
 MAKE_TEST_CASE(misc, verbose_errors, AssertNoLuaError)

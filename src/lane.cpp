@@ -784,15 +784,20 @@ static void lane_main(Lane* const lane_)
         lane_->closeState();
 
         // let's try not to crash if the lane didn't terminate gracefully and the Universe met its end
-        if (!lane_->flaggedAfterUniverseGC.load(std::memory_order_relaxed)) {
-            // done with lua_close(), terminal shutdown sequence may proceed
-            lane_->U->selfdestructingCount.fetch_sub(1, std::memory_order_release);
-        }
+        bool const _universeIsGone{ lane_->flaggedAfterUniverseGC.load(std::memory_order_relaxed) };
+        Universe* const _U{ lane_->U };
 
         // we destroy ourselves, therefore our thread member too, from inside the thread body
         // detach so that we don't try to join, as this doesn't seem a good idea
         lane_->thread.detach();
+        // the destructor and the operator delete of the lane still use the Universe (lane tracker, allocator)
         delete lane_;
+
+        if (!_universeIsGone) {
+            // done with lua_close() and with the Universe, terminal shutdown sequence may proceed
+            // (only now: once the count drops to 0, the Universe can be closed and freed at any time)
+            _U->selfdestructingCount.fetch_sub(1, std::memory_order_release);
+        }
     }
 }
 

@@ -204,9 +204,10 @@ class Lane final
     [[nodiscard]]
     int pushStoredResults(lua_State* L_) const;
     void resetResultsStorage(lua_State* L_, StackIndex self_idx_);
-    void selfdestructAdd();
     [[nodiscard]]
-    bool selfdestructRemove();
+    bool selfdestructAddIfRunning();
+    [[nodiscard]]
+    bool selfdestructRemoveOrFinish(Status st_);
     void securizeDebugName(lua_State* L_);
     void signalReady(bool const canRun_);
     void startThread(lua_State* L_, int priority_, NativePrioFlag native_);

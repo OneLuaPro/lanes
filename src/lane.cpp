@@ -569,28 +569,33 @@ static LuaError run_finalizers(Lane* const lane_, Lane::ErrorTraceLevel const er
 
 // #################################################################################################
 
-/*
- * Add the lane to selfdestruct chain; the ones still running at the end of the
- * whole process will be cancelled.
- */
-void Lane::selfdestructAdd()
+// For lane_gc(): if the lane thread has not published a final status yet, add the lane to the selfdestruct chain, so that the
+// thread cleans up after itself when it ends. Returns false if the final status is already published: the caller cleans up.
+// The status check and the insertion are one step under selfdestructMutex, see selfdestructRemoveOrFinish().
+[[nodiscard]]
+bool Lane::selfdestructAddIfRunning()
 {
     std::lock_guard<std::mutex> _guard{ U->selfdestructMutex };
+    if (status.load(std::memory_order_acquire) >= Lane::Done) {
+        return false;
+    }
     assert(selfdestruct_next == nullptr);
 
     selfdestruct_next = U->selfdestructFirst;
     assert(selfdestruct_next);
 
     U->selfdestructFirst = this;
+    return true;
 }
 
 // #################################################################################################
 
-// A free-running lane has ended; remove it from selfdestruct chain
+// Last step of the lane thread. If the lane is in the selfdestruct chain (its handle was collected while the lane ran), remove it
+// and return true: the caller must close the state and delete the lane. Else publish the final status st_ and return false.
+// Both happen under selfdestructMutex, so lane_gc() either sees the final status, or adds the lane to the chain before we look.
 [[nodiscard]]
-bool Lane::selfdestructRemove()
+bool Lane::selfdestructRemoveOrFinish(Status const st_)
 {
-    bool _found{ false };
     std::lock_guard<std::mutex> _guard{ U->selfdestructMutex };
     // Make sure (within the MUTEX) that we actually are in the chain
     // still (at process exit they will remove us from chain and then
@@ -605,14 +610,18 @@ bool Lane::selfdestructRemove()
                 selfdestruct_next = nullptr;
                 // the terminal shutdown should wait until the lane is done with its lua_close()
                 U->selfdestructingCount.fetch_add(1, std::memory_order_release);
-                _found = true;
-                break;
+                return true;
             }
             _ref = &((*_ref)->selfdestruct_next);
         }
-        assert(_found);
+        assert(false); // we should have found ourselves in the chain
     }
-    return _found;
+    // lock order: selfdestructMutex, then doneMutex
+    // 'doneMutex' protects the -> Done|Error|Cancelled state change, and the Running|Suspended|Resuming state change too
+    std::lock_guard _doneGuard{ doneMutex };
+    status.store(st_, std::memory_order_release);
+    doneCondVar.notify_one(); // wake up master (while 'doneMutex' is on)
+    return false;
 }
 
 // #################################################################################################
@@ -759,22 +768,6 @@ static void lane_main(Lane* const lane_)
             _rc = _rc2; // we're overruling the earlier script error or normal return
         }
         lane_->waiting_on = nullptr;  // just in case
-        if (lane_->selfdestructRemove()) { // check and remove (under lock!)
-            // We're a free-running thread and no-one is there to clean us up.
-            lane_->closeState();
-
-            // let's try not to crash if the lane didn't terminate gracefully and the Universe met its end
-            if (!lane_->flaggedAfterUniverseGC.load(std::memory_order_relaxed)) {
-                // done with lua_close(), terminal shutdown sequence may proceed
-                lane_->U->selfdestructingCount.fetch_sub(1, std::memory_order_release);
-            }
-
-            // we destroy ourselves, therefore our thread member too, from inside the thread body
-            // detach so that we don't try to join, as this doesn't seem a good idea
-            lane_->thread.detach();
-            delete lane_;
-            return;
-        }
     } else {
         // some error occurred in lane_new and we don't have anything to do
         lua_settop(_L, 0); // should already be the case, but I'm paranoid
@@ -783,10 +776,24 @@ static void lane_main(Lane* const lane_)
 
     // leave results (1..top) or error message + stack trace (1..2) on the stack - master will copy them
     Lane::Status const _st{ (_rc == LuaError::OK) ? Lane::Done : kCancelError.equals(_L, StackIndex{ 1 }) ? Lane::Cancelled : Lane::Error };
-    // 'doneMutex' protects the -> Done|Error|Cancelled state change, and the Running|Suspended|Resuming state change too
-    std::lock_guard _guard{ lane_->doneMutex };
-    lane_->status.store(_st, std::memory_order_release);
-    lane_->doneCondVar.notify_one(); // wake up master (while 'lane_->doneMutex' is on)
+    // check the selfdestruct chain and publish the final status in one step (under lock!): lane_gc() reads the status and adds the
+    // lane to the chain under the same lock, so either it sees the final status and cleans up, or we find ourselves in the chain
+    // (also after a failed lane_new(): the handle is garbage from the start and can be collected at any time)
+    if (lane_->selfdestructRemoveOrFinish(_st)) {
+        // We're a free-running thread and no-one is there to clean us up.
+        lane_->closeState();
+
+        // let's try not to crash if the lane didn't terminate gracefully and the Universe met its end
+        if (!lane_->flaggedAfterUniverseGC.load(std::memory_order_relaxed)) {
+            // done with lua_close(), terminal shutdown sequence may proceed
+            lane_->U->selfdestructingCount.fetch_sub(1, std::memory_order_release);
+        }
+
+        // we destroy ourselves, therefore our thread member too, from inside the thread body
+        // detach so that we don't try to join, as this doesn't seem a good idea
+        lane_->thread.detach();
+        delete lane_;
+    }
 }
 
 // #################################################################################################
@@ -839,10 +846,9 @@ static LUAG_FUNC(lane_gc)
         lua_pop(L_, 2);                                                                            // L_: ud
     }
 
-    // We can read 'lane->status' without locks, but not wait for it
-    if (_lane->status.load(std::memory_order_acquire) < Lane::Done) {
+    // read 'lane->status' and add the lane to the selfdestruct chain in one step (under lock!), see selfdestructRemoveOrFinish()
+    if (_lane->selfdestructAddIfRunning()) {
         // still running: will have to be cleaned up later
-        _lane->selfdestructAdd();
         if (_have_gc_cb) {
             luaW_pushstring(L_, "selfdestruct");                                                   // L_: ud gc_cb name status
             lua_call(L_, 2, 0);                                                                    // L_: ud

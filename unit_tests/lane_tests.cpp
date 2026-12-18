@@ -431,6 +431,90 @@ TEST_CASE("lane.cancel")
 // #################################################################################################
 // #################################################################################################
 
+// A lane whose handle was collected while it runs cleans up after itself: it leaves the selfdestruct chain, then closes its
+// state. When the process ends in that moment, the shutdown must wait until the lane is done, else it closes the keepers
+// and frees the Universe while the lane still runs the finalizers of its state.
+
+namespace
+{
+    std::atomic<bool> sSelfCleanupStarted{};
+    std::atomic<bool> sSelfCleanupFinished{};
+
+    // a finalizer that signals when it starts, takes a while, and signals when it ends
+    lua_CFunction sSlowFinalizer = +[](lua_State* const L_) {
+        sSelfCleanupStarted.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds{ 200 });
+        sSelfCleanupFinished.store(true);
+        return 0;
+    };
+
+    // a function that creates a full userdata collected by sSlowFinalizer
+    lua_CFunction sNewSlowFinalizedObject = +[](lua_State* const L_) {
+        std::ignore = luaW_newuserdatauv<int>(L_, UserValueCount{ 0 });                            // L_: u
+        lua_newtable(L_);                                                                          // L_: u mt
+        lua_pushcfunction(L_, sSlowFinalizer);                                                     // L_: u mt gc
+        lua_setfield(L_, -2, "__gc");                                                              // L_: u mt
+        lua_setmetatable(L_, -2);                                                                  // L_: u
+        return 1;
+    };
+
+    // installed as on_state_create: gives every lane the function above
+    lua_CFunction sInstallSlowFinalizedObject = +[](lua_State* const L_) {
+        lua_pushcfunction(L_, sNewSlowFinalizedObject);
+        lua_setglobal(L_, "new_slow_finalized_object");
+        return 0;
+    };
+
+    lua_CFunction sSelfCleanupHasStarted = +[](lua_State* const L_) {
+        lua_pushboolean(L_, sSelfCleanupStarted.load() ? 1 : 0);
+        return 1;
+    };
+} // namespace
+
+TEST_CASE("lanes.shutdown.waits_for_self_cleaning_lane")
+{
+    sSelfCleanupStarted.store(false);
+    sSelfCleanupFinished.store(false);
+
+    LuaState S{ LuaState::WithBaseLibs{ true }, LuaState::WithFixture{ false } };
+    lua_pushcfunction(S, sInstallSlowFinalizedObject);
+    lua_setglobal(S, "install_slow_finalized_object");
+    lua_pushcfunction(S, sSelfCleanupHasStarted);
+    lua_setglobal(S, "self_cleanup_has_started");
+    S.requireSuccess("lanes = require 'lanes'.configure{ on_state_create = install_slow_finalized_object }");
+
+    std::string_view const _script{
+        " local linda = lanes.linda()"
+        " do"
+        "     lanes.gen('*',"
+        "         function()"
+        "             KEEP = new_slow_finalized_object()"
+        "             linda:receive('go')"
+        "         end)()"
+        " end"
+        // the handle is collected while the lane runs: the lane is on its own now
+        " collectgarbage()"
+        " collectgarbage()"
+        // the lane ends its body, leaves the selfdestruct chain and starts closing its state
+        " linda:send('go', true)"
+        " local t = os.time()"
+        " while not self_cleanup_has_started() do"
+        "     assert(os.time() - t < 10, 'the lane did not start its cleanup')"
+        "     lanes.sleep(0.001)"
+        " end"
+    };
+    S.requireSuccess(_script);
+    REQUIRE(sSelfCleanupStarted.load());
+    REQUIRE_FALSE(sSelfCleanupFinished.load());
+
+    // the shutdown must not return before the finalizer of the lane state has finished
+    S.close();
+    REQUIRE(sSelfCleanupFinished.load());
+}
+
+// #################################################################################################
+// #################################################################################################
+
 // unfortunately, VS Test adapter does not list individual sections,
 // so let's create a separate test case for each file with an ugly macro...
 

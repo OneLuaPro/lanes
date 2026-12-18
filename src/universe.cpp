@@ -387,7 +387,12 @@ lanes::AllocatorDefinition Universe::resolveAndValidateAllocator(lua_State* cons
 
 bool Universe::terminateFreeRunningLanes(lua_Duration const shutdownTimeout_, CancelOp const op_)
 {
-    if (selfdestructFirst != SELFDESTRUCT_END) {
+    bool _chainIsEmpty{};
+    {
+        std::lock_guard<std::mutex> _guard{ selfdestructMutex };
+        _chainIsEmpty = (selfdestructFirst == SELFDESTRUCT_END);
+    }
+    if (!_chainIsEmpty) {
         // Signal _all_ still running threads to exit (including the timer thread)
         {
             std::lock_guard<std::mutex> _guard{ selfdestructMutex };
@@ -407,7 +412,7 @@ bool Universe::terminateFreeRunningLanes(lua_Duration const shutdownTimeout_, Ca
         {
             std::chrono::time_point<std::chrono::steady_clock> _until{ std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(shutdownTimeout_) };
 
-            while (selfdestructFirst != SELFDESTRUCT_END) {
+            for (;;) {
                 // give threads time to act on their cancel
                 std::this_thread::yield();
                 // count the number of cancelled thread that didn't have the time to act yet
@@ -421,7 +426,7 @@ bool Universe::terminateFreeRunningLanes(lua_Duration const shutdownTimeout_, Ca
                         _lane = _lane->selfdestruct_next;
                     }
                 }
-                // if timeout elapsed, or we know all threads have acted, stop waiting
+                // if timeout elapsed, or we know all threads have acted (this includes an empty chain), stop waiting
                 std::chrono::time_point<std::chrono::steady_clock> _now = std::chrono::steady_clock::now();
                 if (_n == 0 || (_now >= _until)) {
                     DEBUGSPEW_CODE(DebugSpew(this) << _n << " uncancelled lane(s) remain after waiting " << shutdownTimeout_.count() << "s at process end." << std::endl);
@@ -429,15 +434,17 @@ bool Universe::terminateFreeRunningLanes(lua_Duration const shutdownTimeout_, Ca
                 }
             }
         }
-
-        // If some lanes are currently cleaning after themselves, wait until they are done.
-        // They are no longer listed in the selfdestruct chain, but they still have to lua_close().
-        while (selfdestructingCount.load(std::memory_order_acquire) > 0) {
-            std::this_thread::yield();
-        }
     }
 
-    // are all lanes successfully terminated?
+    // If some lanes are currently cleaning after themselves, wait until they are done.
+    // They are no longer listed in the selfdestruct chain, but they still have to lua_close().
+    // This must not depend on the chain: a lane that left the chain before we were called is not listed either.
+    while (selfdestructingCount.load(std::memory_order_acquire) > 0) {
+        std::this_thread::yield();
+    }
+
+    // are all lanes successfully terminated? (a lane that closed its state can have added the lanes it owned to the chain)
+    std::lock_guard<std::mutex> _guard{ selfdestructMutex };
     return selfdestructFirst == SELFDESTRUCT_END;
 }
 
@@ -477,7 +484,15 @@ int Universe::UniverseGC(lua_State* const L_)
     STACK_CHECK(L_, 2);
 
     {
-        std::lock_guard<std::mutex> _guard{ _U->selfdestructMutex };
+        // A lane leaves the chain and raises selfdestructingCount in one step under selfdestructMutex, then closes its state and
+        // deletes itself without the lock, using the keepers and the Universe. So with the lock held and a count of 0, the chain
+        // lists all lanes that are left, and nothing can be closing behind our back when we take the Universe down.
+        std::unique_lock<std::mutex> _guard{ _U->selfdestructMutex };
+        while (_U->selfdestructingCount.load(std::memory_order_acquire) > 0) {
+            _guard.unlock();
+            std::this_thread::yield();
+            _guard.lock();
+        }
         // now, all remaining lanes are flagged. if they crash because we remove keepers and the Universe from under them, it is their fault
         bool const _detectedUncooperativeLanes{ _U->selfdestructFirst != SELFDESTRUCT_END };
         if (_detectedUncooperativeLanes) {

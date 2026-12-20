@@ -867,11 +867,12 @@ void BeginReceivedKeeperClones(lua_State* const K_)
 
 // called by linda:receive() after the received values were copied out of the keeper (release_ is true only if that succeeded)
 // the keeper copies of clonable full userdata that were taken out are finalized right away instead of waiting for the keeper GC
-// metatable first removed, then __gc called: the copy is finalized exactly once, even if __gc raises an error
+// __gc is called while the copy still has its metatable (a __gc that uses luaL_checkudata() needs it), then the metatable
+// is removed, so that the keeper GC finds no __gc later: the copy is finalized exactly once, even if __gc raises an error
 void EndReceivedKeeperClones(lua_State* const K_, bool const release_)
 {
     STACK_CHECK_START_REL(K_, 0);
-    STACK_GROW(K_, 4);
+    STACK_GROW(K_, 5);
     kKeeperReceivedClonesRegKey.pushValue(K_);                                                     // K_: list|nil
     kKeeperReceivedClonesRegKey.setValue(K_, [](lua_State* L_) { lua_pushnil(L_); });              // K_: list|nil
     if (release_ && lua_istable(K_, -1)) {
@@ -879,21 +880,19 @@ void EndReceivedKeeperClones(lua_State* const K_, bool const release_)
         for (lua_Integer _i{ 1 }; _i <= _count; ++_i) {
             lua_rawgeti(K_, -1, _i);                                                               // K_: list u
             if (lua_getmetatable(K_, -1)) {                                                        // K_: list u mt
-                LuaType const _gcType{ luaW_getfield(K_, kIdxTop, "__gc") };                       // K_: list u mt __gc
-                lua_remove(K_, -2);                                                                // K_: list u __gc
-                lua_pushnil(K_);                                                                   // K_: list u __gc nil
-                lua_setmetatable(K_, -3);                                                          // K_: list u __gc
-                if (_gcType == LuaType::FUNCTION) {
-                    lua_insert(K_, -2);                                                            // K_: list __gc u
-                    if (lua_pcall(K_, 1, 0, 0) != LUA_OK) {                                        // K_: list err?
-                        lua_pop(K_, 1);                                                            // K_: list
+                if (luaW_getfield(K_, kIdxTop, "__gc") == LuaType::FUNCTION) {                     // K_: list u mt __gc
+                    lua_pushvalue(K_, -3);                                                         // K_: list u mt __gc u
+                    if (lua_pcall(K_, 1, 0, 0) != LUA_OK) {                                        // K_: list u mt err?
+                        lua_pop(K_, 1);                                                            // K_: list u mt
                     }
                 } else {
-                    lua_pop(K_, 2);                                                                // K_: list
+                    lua_pop(K_, 1);                                                                // K_: list u mt
                 }
-            } else {
-                lua_pop(K_, 1);                                                                    // K_: list
+                lua_pop(K_, 1);                                                                    // K_: list u
+                lua_pushnil(K_);                                                                   // K_: list u nil
+                lua_setmetatable(K_, -2);                                                          // K_: list u
             }
+            lua_pop(K_, 1);                                                                        // K_: list
         }
     }
     lua_pop(K_, 1);                                                                                // K_:

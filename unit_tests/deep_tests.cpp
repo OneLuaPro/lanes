@@ -210,6 +210,52 @@ TEST_CASE("misc.clonable_userdata.receive_releases_keeper_copy")
             " assert(live() == 0, 'live: ' .. live())"
         );
     }
+
+    // ---------------------------------------------------------------------------------------------
+
+    // the keeper copy must still have its metatable when its __gc is called
+    SECTION("__gc that checks its argument with luaL_checkudata")
+    {
+        S.requireSuccess(
+            " for i = 1, 100 do"
+            "     local c = due.new_checked_clonable() c:set(i)"
+            "     l:send('k', c)"
+            "     local k, r = l:receive('k')"
+            "     assert(k == 'k' and r:get() == i)"
+            " end"
+            " assert(live() == 0, 'live: ' .. live())"
+            " for i = 1, 30 do"
+            "     local c = due.new_checked_clonable() c:set(i)"
+            "     l:send('k', {c})"
+            " end"
+            " assert(live() == 30, 'live: ' .. live())" // the keeper copies, the originals are collected
+            " for i = 1, 10 do"
+            "     local k, x, y, z = l:receive_batched('k', 3)"
+            "     assert(x[1]:get() == 3 * i - 2 and y[1]:get() == 3 * i - 1 and z[1]:get() == 3 * i)"
+            " end"
+            " assert(live() == 0, 'live: ' .. live())"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------------
+
+    SECTION("__gc that raises an error is called exactly once")
+    {
+        S.requireSuccess(
+            " local c = due.new_checked_clonable() c:set(666)" // with this value __gc releases the object, then raises
+            " l:send('k', c)"
+            " c:set(0)"
+            " c = nil"
+            " assert(live() == 1, 'live: ' .. live())"  // the keeper copy
+            " local k, r = l:receive('k')"              // the error of the keeper copy's __gc is swallowed
+            " assert(r:get() == 666)"
+            " r:set(0)"
+            " r = nil"
+            " assert(live() == 0, 'live: ' .. live())"
+            " lanes.collectgarbage()"                   // the keeper GC must not finalize the keeper copy a second time
+            " assert(live() == 0, 'live: ' .. live())"  // -1 if it did
+        );
+    }
 }
 
 #define MAKE_TEST_CASE(DIR, FILE, CONDITION) \

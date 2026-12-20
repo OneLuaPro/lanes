@@ -323,11 +323,60 @@ static int luaD_get_clonable_count(lua_State* const L_)
 // #################################################################################################
 // #################################################################################################
 
+// a second clonable type whose __gc identifies its argument with luaL_checkudata(), as most C modules do.
+// it shares the layout, the counter and the other functions of the type above.
+static constexpr char const* kCheckedClonableName{ "checked_clonable" };
+
+// when a checked clonable holds this value, its __gc raises an error after it released the object
+static constexpr lua_Integer kCheckedClonableGcRaises{ 666 };
+
+// #################################################################################################
+
+[[nodiscard]]
+static int checked_clonable_gc(lua_State* const L_)
+{
+    MyClonableUserdata* const _self{ static_cast<MyClonableUserdata*>(luaL_checkudata(L_, 1, kCheckedClonableName)) };
+    bool const _raise{ _self->val == kCheckedClonableGcRaises };
+    s_clonable_count.fetch_sub(1, std::memory_order_relaxed);
+    _self->val = -1; // poison, so that a test can see when a finalized object is still in use
+    if (_raise) {
+        raise_luaL_error(L_, "checked_clonable: __gc raises on request");
+    }
+    return 0;
+}
+
+// #################################################################################################
+
+static luaL_Reg const checked_clonable_mt[] = {
+    { "__gc", checked_clonable_gc },
+    { "__lanesclone", clonable_lanesclone },
+    { "__tostring", clonable_tostring },
+    { "get", clonable_get },
+    { "set", clonable_set },
+    { nullptr, nullptr }
+};
+
+// #################################################################################################
+
+[[nodiscard]]
+static int luaD_new_checked_clonable(lua_State* const L_)
+{
+    MyClonableUserdata* const _self{ static_cast<MyClonableUserdata*>(lua_newuserdatauv(L_, sizeof(MyClonableUserdata), UserValueCount{ 0 })) };
+    _self->val = 0;
+    s_clonable_count.fetch_add(1, std::memory_order_relaxed);
+    luaW_setmetatable(L_, kCheckedClonableName);
+    return 1;
+}
+
+// #################################################################################################
+// #################################################################################################
+
 static luaL_Reg const deep_module[] = {
     { "get_deep_count", luaD_get_deep_count },
     { "new_deep", luaD_new_deep },
     { "get_clonable_count", luaD_get_clonable_count },
     { "new_clonable", luaD_new_clonable },
+    { "new_checked_clonable", luaD_new_checked_clonable },
     { nullptr, nullptr }
 };
 
@@ -345,6 +394,14 @@ LANES_API int luaopen_deep_userdata_example(lua_State* L)
         lua_setfield(L, -2, "__index");                                                            // M mt
     }
     lua_setfield(L, -2, "__clonableMT");                                                           // M
+
+    if (luaL_newmetatable(L, kCheckedClonableName))                                                // M mt
+    {
+        luaW_registerlibfuncs(L, checked_clonable_mt);
+        lua_pushvalue(L, -1);                                                                      // M mt mt
+        lua_setfield(L, -2, "__index");                                                            // M mt
+    }
+    lua_setfield(L, -2, "__checkedClonableMT");                                                    // M
 
     if (luaL_newmetatable(L, "deep"))                                                              // mt
     {

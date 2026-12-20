@@ -395,6 +395,7 @@ TEST_CASE("scripted_tests." #DIR "." #FILE) \
     _runner.performTest(FileRunnerParam{ #DIR "/" #FILE, TestType::AssertNoLuaError }); \
 }
 
+MAKE_TEST_CASE(linda, cancel_before_wait)
 MAKE_TEST_CASE(linda, multiple_keepers)
 MAKE_TEST_CASE(linda, send_receive)
 MAKE_TEST_CASE(linda, send_receive_func_and_string)

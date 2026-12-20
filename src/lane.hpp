@@ -50,6 +50,8 @@ enum class [[nodiscard]] WakeLane
     Yes
 };
 
+class LindaSignal;
+
 class Lane final
 {
     public:
@@ -119,9 +121,11 @@ class Lane final
     // M: sets to Pending (before launching)
     // S: updates -> Running/Waiting/Suspended -> Done/Error/Cancelled
 
-    // accessed under control of status acquire/release semantics
+    // accessed with doneMutex locked
     // When status is Waiting, points on the linda's signal the thread waits on, else nullptr
-    std::condition_variable* waiting_on{ nullptr };
+    // A lane tests cancelRequest and sets waiting_on with doneMutex locked, and unlocks doneMutex only by starting to wait:
+    // whoever holds doneMutex and finds waiting_on set can wake the lane, the notification can't come too early
+    LindaSignal* waiting_on{ nullptr };
 
     std::atomic<CancelRequest> cancelRequest{ CancelRequest::None };
     static_assert(std::atomic<CancelRequest>::is_always_lock_free);

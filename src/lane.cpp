@@ -28,6 +28,7 @@ THE SOFTWARE.
 
 #include "debugspew.hpp"
 #include "intercopycontext.hpp"
+#include "linda.hpp"
 #include "threading.hpp"
 #include "tools.hpp"
 
@@ -692,8 +693,7 @@ static void lane_main(Lane* const lane_)
                         lane_->status.store(Lane::Suspended, std::memory_order_release); // Running -> Suspended
                         lane_->doneCondVar.notify_one();
                         // wait until the user wants us to resume
-                        // update waiting_on, so that the lane can be woken by cancellation requests here
-                        lane_->waiting_on = &lane_->doneCondVar;
+                        // a cancellation request wakes us here too: Lane::internalCancel() notifies doneCondVar when we are Suspended
                         lane_->doneCondVar.wait(_guard,
                             [lane_,&_shouldClose]()
                             {
@@ -704,7 +704,6 @@ static void lane_main(Lane* const lane_)
                             }
                         );
                         // here lane_->doneMutex is locked again
-                        lane_->waiting_on = nullptr;
                         lane_->status.store(Lane::Running, std::memory_order_release); // Resuming -> Running
                     }
                 } else {
@@ -767,7 +766,10 @@ static void lane_main(Lane* const lane_)
             // the finalizer generated an error, and left its own error message [and stack trace] on the stack
             _rc = _rc2; // we're overruling the earlier script error or normal return
         }
-        lane_->waiting_on = nullptr;  // just in case
+        {
+            std::lock_guard _guard{ lane_->doneMutex }; // Lane::internalCancel() reads waiting_on with doneMutex locked
+            lane_->waiting_on = nullptr; // just in case
+        }
     } else {
         // some error occurred in lane_new and we don't have anything to do
         lua_settop(_L, 0); // should already be the case, but I'm paranoid
@@ -975,12 +977,19 @@ CancelResult Lane::internalCancel(CancelRequest const rq_, std::chrono::time_poi
         // lane_->thread.get_stop_source().request_stop();
     }
     if (wakeLane_ == WakeLane::Yes) { // wake the thread so that execution returns from any pending linda operation if desired
-        auto const _status{ status.load(std::memory_order_acquire) };
-        if (_status == Lane::Waiting || _status == Lane::Suspended) { // waiting_on is updated under control of status acquire/release semantics
-            if (std::condition_variable* const _waiting_on{ waiting_on }) {
-                _waiting_on->notify_all();
-            }
+        // doneMutex makes sure that the notification is not lost: a lane that is about to wait tests cancelRequest (and in a
+        // linda operation sets waiting_on) with doneMutex locked, and unlocks it only by starting to wait (WaitInternal() in
+        // linda.cpp, lane_main()). So either the lane sees the request before it waits, or it is waiting by the time we hold
+        // the mutex.
+        // This takes no keeper mutex, which other lanes can hold for the time of a long keeper call (and at shutdown
+        // Universe::terminateFreeRunningLanes() calls us with selfdestructMutex locked).
+        doneMutex.lock();
+        if (LindaSignal* const _waiting_on{ waiting_on }) { // waiting in a linda operation
+            _waiting_on->notify_all();
+        } else if (status.load(std::memory_order_acquire) == Lane::Suspended) { // a coroutine lane that waits to be resumed
+            doneCondVar.notify_all();
         }
+        doneMutex.unlock();
     }
     // wait until the lane stops working with its state (either Suspended or Done+)
     CancelResult const result{ waitForCompletion(until_, false) ? CancelResult::Cancelled : CancelResult::Timeout };
@@ -1466,7 +1475,7 @@ bool Lane::waitForJoin(lua_State* const L_, std::chrono::time_point<std::chrono:
 
     // if lane is suspended, force the yield loop to break, and the termination of the thread
     if (status.load(std::memory_order_acquire) == Lane::Suspended) {
-        LUA_ASSERT(L_, waiting_on == &doneCondVar);
+        LUA_ASSERT(L_, waiting_on == nullptr);
         status.store(Lane::Closing, std::memory_order_release);
         doneCondVar.notify_all();
         // wait until done

@@ -10,6 +10,36 @@ struct Keeper;
 
 DECLARE_UNIQUE_TYPE(LindaGroup, int);
 
+// #################################################################################################
+
+// What a blocking linda operation waits on. The waiting thread unlocks the keeper mutex for the time of the wait, and a
+// lane unlocks its doneMutex too (see WaitInternal() in linda.cpp and Lane::internalCancel()), so that a notification
+// sent with one of these mutexes locked can't come before the thread waits.
+// This is what std::condition_variable_any does, written with a mutex and a std::condition_variable.
+// std::condition_variable_any itself is not used on purpose:
+// - Its members are noexcept and get inlined, which puts regions that end in std::terminate() in the functions that
+//   use them. On Windows, a Lua error (a longjmp) unwinds the C++ frames it leaves and can run into such a region:
+//   linda:wake() with an unknown hint ended the process that way. For the same reason the members of this class are
+//   not inlined.
+// - With MSVC's library, its timed wait reports a wakeup when it ends a little before its time.
+class LindaSignal final
+{
+    private:
+    // a thread that is going to wait locks it before it unlocks the caller's mutexes, and unlocks it by waiting
+    std::mutex mutex;
+    std::condition_variable condVar;
+
+    public:
+    // wakes the waiting threads. Sent with the keeper mutex locked, it can't be missed by an operation on a linda of that
+    // keeper, sent with the doneMutex of a lane locked, it can't be missed by that lane
+    LANES_NOINLINE void notify_all() noexcept;
+    // to be called with keeperMutex_ and laneMutex_ (if any) locked: unlocks them, waits, locks them again
+    [[nodiscard]]
+    LANES_NOINLINE std::cv_status wait_until(std::mutex& keeperMutex_, std::mutex* laneMutex_, std::chrono::time_point<std::chrono::steady_clock> until_) noexcept;
+};
+
+// #################################################################################################
+
 class Linda final
 : public DeepPrelude // Deep userdata MUST start with this header
 {
@@ -35,8 +65,8 @@ class Linda final
     lua_Duration wakePeriod{};
 
     public:
-    std::condition_variable readHappened{};
-    std::condition_variable writeHappened{};
+    LindaSignal readHappened{};
+    LindaSignal writeHappened{};
     KeeperIndex const keeperIndex{ -1 }; // the keeper associated to this linda
     Status cancelStatus{ Status::Active };
 

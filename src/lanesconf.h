@@ -42,6 +42,13 @@
 #endif // __cplusplus
 #endif // (defined PLATFORM_WIN32) || (defined PLATFORM_POCKETPC)
 
+// a function that must not be inlined in its callers (see LindaSignal in linda.hpp)
+#ifdef _MSC_VER
+#define LANES_NOINLINE __declspec(noinline)
+#else // _MSC_VER
+#define LANES_NOINLINE __attribute__((noinline))
+#endif // _MSC_VER
+
 // LANES_DEBUG has to be provided externally (makefile, vcproj, whatever)
 #ifdef LANES_DEBUG
 #define HAVE_LUA_ASSERT() 1

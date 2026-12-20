@@ -532,6 +532,7 @@ TEST_CASE("scripted_tests." #DIR "." #FILE) \
 #endif // LUA_VERSION_NUM
 
 MAKE_TEST_CASE(lane, body_is_a_c_function, AssertNoLuaError)
+MAKE_TEST_CASE(lane, cancel_before_linda_wait, AssertNoLuaError)
 MAKE_TEST_CASE(lane, collect_handle_while_ending, AssertNoLuaError)
 MAKE_TEST_CASE(lane, selfdestruct_at_shutdown, AssertNoLuaError)
 MAKE_TEST_CASE(lane, cooperative_shutdown, AssertNoLuaError)

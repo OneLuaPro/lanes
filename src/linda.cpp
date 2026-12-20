@@ -147,10 +147,17 @@ namespace {
     }
 
     // #############################################################################################
-    static bool WaitInternal([[maybe_unused]] lua_State* const L_, Lane* const lane_, Linda* const linda_, Keeper* const keeper_, std::condition_variable& waitingOn_, std::chrono::time_point<std::chrono::steady_clock> until_)
+    // called with the keeper mutex locked, returns with the keeper mutex locked
+    static bool WaitInternal([[maybe_unused]] lua_State* const L_, Lane* const lane_, Linda* const linda_, Keeper* const keeper_, LindaSignal& waitingOn_, std::chrono::time_point<std::chrono::steady_clock> until_)
     {
         Lane::Status _prev_status{ Lane::Error }; // prevent 'might be used uninitialized' warnings
         if (lane_ != nullptr) {
+            lane_->doneMutex.lock();
+            // a cancel request can have arrived since the caller tested it (during the keeper call): don't wait, nobody would wake us
+            if (lane_->cancelRequest.load(std::memory_order_relaxed) != CancelRequest::None) {
+                lane_->doneMutex.unlock();
+                return true; // the caller tests cancelRequest before anything else
+            }
             // change status of lane to "waiting"
             _prev_status = lane_->status.load(std::memory_order_acquire); // Running, most likely
             LUA_ASSERT(L_, _prev_status == Lane::Running); // but check, just in case
@@ -171,13 +178,15 @@ namespace {
         });
 
         // operation can't complete: wake when it is signalled to be possible, or when timeout is reached
-        std::unique_lock<std::mutex> _guard{ keeper_->mutex, std::adopt_lock };
-        std::cv_status const _status{ waitingOn_.wait_until(_guard, _until_check_cancel) };
-        _guard.release(); // we don't want to unlock the mutex on exit!
+        // the wait unlocks the keeper mutex and the lane's doneMutex, and locks them again before it returns.
+        // Lane::internalCancel() notifies with doneMutex locked, so a cancel request that arrives after the test of cancelRequest
+        // above finds the lane waiting
+        std::cv_status const _status{ waitingOn_.wait_until(keeper_->mutex, lane_ ? &lane_->doneMutex : nullptr, _until_check_cancel) };
         bool const _try_again{ _forceTryAgain || (_status == std::cv_status::no_timeout) }; // detect spurious wakeups
         if (lane_ != nullptr) {
             lane_->waiting_on = nullptr;
             lane_->status.store(_prev_status, std::memory_order_release);
+            lane_->doneMutex.unlock();
         }
         return _try_again;
     }
@@ -307,6 +316,40 @@ namespace {
 // #################################################################################################
 
 LUAG_FUNC(linda);
+
+// #################################################################################################
+// #################################################################################################
+// ################################## LindaSignal implementation ###################################
+// #################################################################################################
+// #################################################################################################
+
+void LindaSignal::notify_all() noexcept
+{
+    // a thread that is about to wait holds the mutex until it waits: once we got it, the notification reaches that thread
+    mutex.lock();
+    mutex.unlock();
+    condVar.notify_all();
+}
+
+// #################################################################################################
+
+std::cv_status LindaSignal::wait_until(std::mutex& keeperMutex_, std::mutex* const laneMutex_, std::chrono::time_point<std::chrono::steady_clock> const until_) noexcept
+{
+    // from here on, whoever locks one of the caller's mutexes to notify us has to wait until we wait
+    std::unique_lock<std::mutex> _guard{ mutex };
+    if (laneMutex_ != nullptr) {
+        laneMutex_->unlock();
+    }
+    keeperMutex_.unlock();
+    std::cv_status const _status{ condVar.wait_until(_guard, until_) };
+    // unlock before locking the caller's mutexes again: who holds one of them can be inside notify_all()
+    _guard.unlock();
+    keeperMutex_.lock();
+    if (laneMutex_ != nullptr) {
+        laneMutex_->lock();
+    }
+    return _status;
+}
 
 // #################################################################################################
 // #################################################################################################
@@ -509,21 +552,32 @@ LUAG_FUNC(linda_cancel)
     // make sure we got 2 arguments: the linda and the cancellation mode
     luaL_argcheck(L_, lua_gettop(L_) <= 2, 2, "wrong number of arguments");
 
+    auto _status{ Linda::Status::Cancelled };
+    bool _wakeReaders{ false }, _wakeWriters{ false };
     if (_who == "both") { // tell everyone to wake up
-        _linda->cancelStatus = Linda::Status::Cancelled;
-        _linda->writeHappened.notify_all();
-        _linda->readHappened.notify_all();
+        _wakeReaders = _wakeWriters = true;
     } else if (_who == "none") { // reset flag
-        _linda->cancelStatus = Linda::Status::Active;
+        _status = Linda::Status::Active;
     } else if (_who == "read") { // tell blocked readers to wake up
-        _linda->cancelStatus = Linda::Status::Cancelled;
-        _linda->writeHappened.notify_all();
+        _wakeReaders = true;
     } else if (_who == "write") { // tell blocked writers to wake up
-        _linda->cancelStatus = Linda::Status::Cancelled;
-        _linda->readHappened.notify_all();
+        _wakeWriters = true;
     } else {
         raise_luaL_error(L_, "unknown wake hint '%s'", _who.data());
     }
+
+    // The status changes and the waiting threads are notified with the keeper mutex locked. A blocking operation tests the
+    // status and starts to wait without unlocking this mutex in between, so it either sees the new status, or it is waiting
+    // when we notify. Without the mutex, an operation that had tested the status but did not wait yet was never woken.
+    Keeper* const _keeper{ _linda->acquireKeeper() }; // nullptr during shutdown: no keeper, nobody waits
+    _linda->cancelStatus = _status;
+    if (_wakeReaders) {
+        _linda->writeHappened.notify_all();
+    }
+    if (_wakeWriters) {
+        _linda->readHappened.notify_all();
+    }
+    _linda->releaseKeeper(_keeper);
     return 0;
 }
 

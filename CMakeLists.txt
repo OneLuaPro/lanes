@@ -124,11 +124,57 @@ set(INSTALL_DATA
   CACHE PATH "Directory the package can store documentation, tests or other data in.")
 
 # ------------------------------------------------------------------------------
+# Documentation (Pandoc)
+# lanes.html = docs/oneluapro/lanes.md.in + the reference in docs/index.html, the
+# file of the original project. The filter docs/oneluapro/lanes.lua joins them
+# and compares them with the source code. Required on Windows only, a build on
+# Linux without pandoc has no documentation.
+find_program(PANDOC_EXECUTABLE pandoc DOC "Path to pandoc executable")
+if(NOT PANDOC_EXECUTABLE AND WIN32)
+  message(FATAL_ERROR "Pandoc not found, it is needed to create lanes.html.")
+elseif(NOT PANDOC_EXECUTABLE)
+  message(WARNING "Pandoc not found, lanes.html is not created.")
+endif()
+# version number in the documentation, from src/lanes.hpp
+set(LANES_VERSION "")
+foreach(_part MAJOR MINOR PATCH)
+  file(STRINGS src/lanes.hpp _line REGEX "^#define LANES_VERSION_${_part} [0-9]+")
+  if(NOT _line MATCHES " ([0-9]+)")
+    message(FATAL_ERROR "No LANES_VERSION_${_part} in src/lanes.hpp.")
+  endif()
+  list(APPEND LANES_VERSION ${CMAKE_MATCH_1})
+endforeach()
+list(JOIN LANES_VERSION "." LANES_VERSION)
+message(STATUS "lanes version         : ${LANES_VERSION}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/lanes.hpp)
+
+set(DOC_SOURCE "${PROJECT_BINARY_DIR}/lanes.md")
+configure_file(docs/oneluapro/lanes.md.in "${DOC_SOURCE}" @ONLY)
+set(DOC_HTML "${PROJECT_BINARY_DIR}/lanes.html")
+add_custom_command(
+  OUTPUT "${DOC_HTML}"
+  COMMAND ${PANDOC_EXECUTABLE} "${DOC_SOURCE}"
+  -f gfm -t html5 -s --metadata title=lanes --metadata lang=en
+  --metadata reference=docs/index.html --metadata src=src
+  --lua-filter docs/oneluapro/lanes.lua --toc --toc-depth=2
+  --embed-resources --css docs/oneluapro/lanes.css -o "${DOC_HTML}"
+  DEPENDS "${DOC_SOURCE}" docs/index.html
+  docs/oneluapro/lanes.lua docs/oneluapro/lanes.css
+  src/lanes.lua src/lane.cpp src/linda.cpp
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  COMMENT "Converting lanes.md to lanes.html"
+  VERBATIM
+)
+if(PANDOC_EXECUTABLE)
+  add_custom_target(lanes_doc ALL DEPENDS "${DOC_HTML}")
+  INSTALL (FILES "${DOC_HTML}" DESTINATION ${INSTALL_DATA})
+endif()
+
+# ------------------------------------------------------------------------------
 # Install files
 INSTALL (TARGETS lanes_core DESTINATION ${INSTALL_CMOD})
 INSTALL (FILES src/lanes.lua DESTINATION ${INSTALL_LMOD})
 INSTALL (FILES ABOUT BUGS COPYRIGHT CHANGES README TODO DESTINATION ${INSTALL_DATA}/misc)
-INSTALL (DIRECTORY docs/ DESTINATION ${INSTALL_DATA})
 INSTALL (DIRECTORY tests DESTINATION ${INSTALL_DATA})
 
 # ------------------------------------------------------------------------------

@@ -1,0 +1,218 @@
+<!-- Source of lanes.html. CMake fills in the version, docs/oneluapro/lanes.lua
+     adds the reference in docs/index.html, the file of the original project. -->
+
+# Lanes in OneLuaPro
+
+`lanes` runs Lua functions in parallel, each one in a thread of its own. This makes calculations faster, because they use all cores of the CPU, and it keeps a program responsive while something takes a long time. OneLuaPro contains version @LANES_VERSION@ of [Lanes](https://github.com/LuaLanes/lanes) with corrections of its own, see [Differences to the original module](#differences-to-the-original-module).
+
+There are only two things to know:
+
+- A **lane** is a function that runs in its own thread, with its own Lua state. It shares no variables with the rest of the program, therefore no locks are needed.
+- A **linda** is a mailbox through which lanes exchange data while they run. It has any number of slots, each one with a name and a queue of values.
+
+<figure>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 210" width="760" role="img" aria-label="The main program starts lanes and gets their results. Main program and lanes send and receive values through a linda." font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#57606a"/></marker></defs>
+<g fill="#ffffff" stroke="#0969da" stroke-width="1.5"><rect x="10" y="20" width="170" height="170" rx="8"/><rect x="580" y="20" width="170" height="70" rx="8"/><rect x="580" y="120" width="170" height="70" rx="8"/></g>
+<rect x="290" y="95" width="180" height="95" rx="8" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+<g text-anchor="middle" fill="#24292e"><g font-weight="600"><text x="95" y="98">Main program</text><text x="665" y="51">Lane 1</text><text x="665" y="151">Lane 2</text><text x="380" y="120">Linda</text></g><g fill="#57606a" font-size="13"><text x="95" y="120">Lua state</text><text x="665" y="72">own Lua state</text><text x="665" y="172">own Lua state</text><text x="380" y="145">"tasks": 4, 5, 6</text><text x="380" y="168">"results": 1, 4, 9</text><text x="380" y="30">lanes.gen(...)(arguments)</text><text x="380" y="66">lane[1], lane:join()</text></g></g>
+<g stroke="#57606a" stroke-width="1.5" fill="none"><path d="M182 38H576" marker-end="url(#arrow)"/><path d="M578 74H184" marker-end="url(#arrow)"/><path d="M184 142H286" marker-start="url(#arrow)" marker-end="url(#arrow)"/><path d="M474 130C530 130 520 84 576 84" marker-start="url(#arrow)" marker-end="url(#arrow)"/><path d="M474 155H576" marker-start="url(#arrow)" marker-end="url(#arrow)"/></g>
+</svg>
+</figure>
+
+## Use all CPU cores
+
+`lanes.gen()` prepares a function, each call of the result starts one lane with it. The call returns at once with a handle. `job[1]` waits until the lane has finished and gives its first result:
+
+```lua
+local lanes = require "lanes"
+
+local function countPrimes(first, last)
+   local count = 0
+   for n = math.max(first, 2), last do
+      local isPrime = true
+      for d = 2, math.floor(math.sqrt(n)) do
+         if n % d == 0 then
+            isPrime = false
+            break
+         end
+      end
+      if isPrime then
+         count = count + 1
+      end
+   end
+   return count
+end
+
+local start = lanes.gen("*", countPrimes)     -- "*": all standard libraries
+local jobs = {}
+for i = 1, 4 do
+   jobs[i] = start((i - 1) * 250000 + 1, i * 250000)
+end
+
+local total = 0
+for _, job in ipairs(jobs) do
+   total = total + job[1]                     -- waits for the lane
+end
+print(total)                                  --> 78498
+```
+
+More lanes than cores do not make a calculation faster. On Windows, `os.getenv("NUMBER_OF_PROCESSORS")` tells the number of cores.
+
+## Distribute many tasks
+
+If there are many small tasks, let a few lanes run all the time and fetch their tasks from a linda. The results come back in the order in which they are ready:
+
+```lua
+local lanes = require "lanes"
+
+local linda = lanes.linda()
+
+local function work()
+   while true do
+      local _, task = linda:receive("tasks")          -- waits for a task
+      if task == "stop" then
+         return
+      end
+      linda:send("results", { task = task, value = task ^ 2 })
+   end
+end
+
+local workers = {}
+for i = 1, 4 do
+   workers[i] = lanes.gen("*", work)()
+end
+
+for task = 1, 10 do
+   linda:send("tasks", task)
+end
+for _ = 1, 10 do
+   local _, result = linda:receive("results")
+   print(result.task, result.value)
+end
+
+for _ = 1, #workers do
+   linda:send("tasks", "stop")
+end
+for _, worker in ipairs(workers) do
+   assert(worker:join())                              -- reports an error, if any
+end
+```
+
+## Stop a lane
+
+A lane can only be stopped cleanly if it cooperates. It calls `cancel_test()` from time to time:
+
+```lua
+local lanes = require "lanes"
+
+local function measure()
+   local lanes = require "lanes"
+   local count = 0
+   while not cancel_test() do                 -- true after the request to stop
+      count = count + 1
+      lanes.sleep(0.1)
+   end
+   return count
+end
+
+local lane = lanes.gen("*", measure)()
+lanes.sleep(1)
+lane:cancel("soft")
+print(lane[1])                                --> about 10
+```
+
+`lane:cancel()` without `"soft"` ends the lane with an error at the next opportunity, see [`lane:cancel()`](#lane:cancel).
+
+## Find errors
+
+An error in a lane does not stop the program. It shows up when the result is read: `lane[1]` raises it again, `lane:join()` returns it. If nobody asks for the result, the error stays unnoticed.
+
+To save time, Lanes removes the line numbers from the functions that it passes to a lane, and error messages begin with `?:?:`. Switch this off while you look for an error:
+
+```lua
+local lanes = require "lanes".configure { strip_functions = false }
+
+local function average(values)
+   local sum = 0
+   for _, value in ipairs(values) do
+      sum = sum + value
+   end
+   return sum / #values
+end
+
+local lane = lanes.gen("*", { error_trace_level = "basic" }, average)({ 1, 2, "x" })
+local ok, err, trace = lane:join()
+if not ok then
+   print(err)                                 --> average.lua:6: attempt to add ...
+   print(table.concat(trace or {}, "\n"))     -- the calls that led there
+end
+```
+
+## Points to note
+
+- Without `"*"` or the names of some libraries, a lane has no functions at all, not even `print` or `error`.
+- Load modules inside the function with `require`. Functions and objects of a module that was loaded outside cannot simply be used in the lane, see [C functions and userdata](#function_notes).
+- A lane gets copies: of its arguments, of the local variables that it uses, and of everything that goes through a linda. Changes to a table in a lane are not visible outside.
+- Files, sockets, database connections and coroutines cannot be passed. Open them in the lane that uses them.
+- A cancelled lane has no results, `lane[1]` is `nil` then, without an error.
+- When the main program ends, lanes that still run are stopped. Wait for them with `lane:join()` if their work matters.
+- In a program with windows, only the main program may use the windows. A lane reports to them through [wxLanesBridge](../wxLanesBridge/topics/readme.md.html).
+
+## Differences to the original module
+
+OneLuaPro corrects some errors of Lanes. Scripts that also run with a module from another source should not rely on this:
+
+- `lane:cancel()` and `linda:cancel()` always reach a lane that is just about to wait for a linda. In the original module the request can get lost, and `lane:cancel()` waits forever.
+- A result that cannot be passed back is an error that can be handled. The original module ends the whole program.
+- The program can end safely while lanes without a handle still finish their work. The original module can crash.
+- A module that was loaded before `lanes.configure()` can still be registered with `lanes.require()`.
+- Clonable userdata that goes through a linda is released again, and immediately after `linda:receive()`. The original module loses the memory of each object.
+
+# Overview
+
+| Module | |
+|---|---|
+| [`lanes.configure()`](#lanes.configure) | set options, before anything else |
+| [`lanes.gen()`](#lanes.gen), [`lanes.coro()`](#lanes.coro) | prepare a function, or a coroutine, to run in lanes |
+| [`lanes.linda()`](#lanes.linda) | create a linda |
+| [`lanes.require()`, `lanes.register()`](#lanes.require) | make the functions of a module known to Lanes |
+| [`lanes.sleep()`](#lanes.sleep), [`lanes.now_secs()`](#lanes.now_secs) | wait, read the clock |
+| [`lanes.timer()`](#lanes.timer), [`lanes.timers()`](#lanes.timers) | write to a linda at a given time or regularly |
+| [`lanes.genlock()`](#lanes.genlock), [`lanes.genatomic()`](#lanes.genatomic) | locks and counters for several lanes |
+| [`lanes.threads()`](#lanes.threads) | list all lanes |
+| [`lanes.set_thread_priority()`](#lanes.set_thread_priority), [`lanes.thread_priority_range()`](#lanes.thread_priority_range), [`lanes.set_thread_affinity()`](#lanes.set_thread_affinity) | priority and CPU cores of a thread |
+| [`lanes.finally()`](#lanes.finally) | call a function at the end of the program |
+| [`lanes.nameof()`](#lanes.nameof), [`lanes.collectgarbage()`](#lanes.collectgarbage) | for the search for errors |
+| `lanes.null` | stands for `nil` in a linda |
+| `lanes.cancel_error` | the error that ends a cancelled lane |
+
+| Handle of a lane | |
+|---|---|
+| [`lane[1]`, `lane[2]`, ...](#lane[n]) | wait for the lane and read its results |
+| [`lane:join()`](#lane:join) | wait for the lane, with a timeout, without raising its error |
+| [`lane.status`](#lane.status) | `"running"`, `"waiting"`, `"done"`, `"error"`, ... |
+| [`lane:cancel()`](#lane:cancel) | stop the lane |
+| [`lane:resume()`](#coroutines) | continue a coroutine lane |
+| [`lane:get_threadname()`](#lanes.gen), [`lane.error_trace_level`](#lane.error_trace_level) | the name and the setting from the start |
+
+| Inside a lane | |
+|---|---|
+| [`cancel_test()`](#cancel_test) | has someone asked the lane to stop? |
+| [`set_finalizer()`](#set_finalizer) | call a function when the lane ends |
+| [`lane_threadname()`](#lanes.gen) | read or change the name of the lane |
+
+| Linda | |
+|---|---|
+| [`linda:send()`](#linda:send), [`linda:receive()`](#linda:receive), [`linda:receive_batched()`](#linda:receive_batched) | add values to the queue of a slot, take them out |
+| [`linda:set()`](#linda:set), [`linda:get()`](#linda:get) | use a slot like a variable |
+| [`linda:limit()`](#linda:limit), [`linda:restrict()`](#linda:restrict) | limit the length of a queue, the use of a slot |
+| [`linda:count()`](#linda:count), [`linda:dump()`](#linda:dump) | look at the contents |
+| [`linda:cancel()`](#linda:cancel), [`linda.status`](#linda.status), [`linda:wake()`](#linda:wake) | wake up waiting lanes |
+| [`linda:collectgarbage()`](#linda:collectgarbage), [`linda:deep()`](#linda:deep) | for special purposes |
+
+<!-- reference -->
+
+# Credits and license
+
+Lanes was written by Asko Kauppi and is developed by Benoit Germain. The module is covered by the MIT license.

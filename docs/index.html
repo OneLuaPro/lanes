@@ -578,7 +578,7 @@ static constexpr lua_CFunction _provideAllocator = +[](lua_State* const L_) {
 	Embedders can call the equivalent function <code>lanes_register()</code> from the C side, through <code>lua_call()</code> or similar.
 </p>
 
-<table border="1" bgcolor="#FFFFE0" cellpadding="10" style="width:50%">
+<table border="1" bgcolor="#E0E0FF" cellpadding="10" style="width:50%">
 	<tr>
 		<td>
 			<pre>
@@ -946,7 +946,7 @@ static constexpr lua_CFunction _provideAllocator = +[](lua_State* const L_) {
 <p>
 	It is possible to have the lane body run inside the lane as a coroutine. For this, just use <code>lanes.coro()</code> instead of <code>lanes.gen()</code>.
 
-	<table border="1" bgcolor="#FFFFE0" cellpadding="10" style="width:50%">
+	<table border="1" bgcolor="#E0E0FF" cellpadding="10" style="width:50%">
 		<tr>
 			<td>
 				<pre>	local lane_h = lanes.coro(...)(...)</pre>
@@ -955,9 +955,9 @@ static constexpr lua_CFunction _provideAllocator = +[](lua_State* const L_) {
 	</table>
 
 	Coroutine lanes operate mostly like regular coroutines. They can use <code>coroutine.yield()</code> normally.<br />
-	A yielded coroutine lane has a <code>"suspended"</code> status. It can be resumed with <code>lane_h:resume(values...), which returns the yielded values</code>.
+	A yielded coroutine lane has a <code>"suspended"</code> status. It can be resumed with <code>lane_h:resume(values...)</code>, which returns the yielded values.
 	The latter can also be the returned values of <code>lane_h:join()</code> or accessed by regular lane indexing (see <a href="#results">Results and errors</a>).<br />
-	<table border="1" bgcolor="#FFFFE0" cellpadding="10" style="width:50%">
+	<table border="1" bgcolor="#E0E0FF" cellpadding="10" style="width:50%">
 		<tr>
 			<td>
 				<pre>	local yielded_values = lane_h:resume(reply_values...)</pre>
@@ -1183,7 +1183,7 @@ static constexpr lua_CFunction _provideAllocator = +[](lua_State* const L_) {
 </pre></td></tr></table>
 
 <p>
-	Makes sure lane has finished or yielded, and gives its first (maybe only) return value. Other return values will be available in other <code>lane_h</code> indices.
+	Makes sure lane has finished or yielded, and gives its first (maybe only) return value. Other return values will be available in other <code>lane_h</code> indices, their number in <code>lane_h[0]</code>.
 	<br />
 	If the lane ended in an error, it is propagated to master state at this place.
 </p>
@@ -1215,7 +1215,7 @@ static constexpr lua_CFunction _provideAllocator = +[](lua_State* const L_) {
 <table border=1 bgcolor="#FFFFE0" cellpadding="10" style="width:50%"><tr><td><pre>
 	local lanes = require "lanes"
 
-	f = lanes.gen(function() error "!!!" end)
+	f = lanes.gen("*", function() error "!!!" end)
 	a = f(1)
 
 	--print(a[1])   -- propagates error
@@ -1297,7 +1297,7 @@ static constexpr lua_CFunction _provideAllocator = +[](lua_State* const L_) {
 	If the lane is still running after the timeout expired, there is a chance Lanes will freeze forever at shutdown when failing to terminate all free-running lanes within the specified timeout.
 </p>
 <p>
-	Cancellation is tested <u>before</u> going to sleep in <code>receive()</code>, <code>receive_batched()</code> or <code>send()</code> calls and after executing <code>cancelstep</code> Lua statements. A pending <code>receive()</code>or <code>send()</code> call is awakened.
+	Cancellation is tested <u>before</u> going to sleep in <code>receive()</code>, <code>receive_batched()</code> or <code>send()</code> calls. A pending <code>receive()</code> or <code>send()</code> call is awakened.
 	<br />
 	This means the execution of the lane will resume although the operation has not completed, to give the lane a chance to detect cancellation (even in the case the code waits on a <a href="#lindas">linda</a> with infinite timeout).
 	<br />
@@ -1420,7 +1420,7 @@ static constexpr lua_CFunction _provideAllocator = +[](lua_State* const L_) {
 		<li><code>tostring(linda)</code> returns a string of the form <code>"Linda: &lt;opt_name&gt;"</code></li>
 		<li>
 			Several linda objects may share the same <a href="#keepers">Keeper state</a>. In case there is more than one user <a href="#keepers">Keeper state</a>, assignation must be controlled with the linda's group (an integer in <code>[0,nb_user_keepers]</code>).
-			Lanes has an internal linda used for timers and <code>lanes.wait()</code>; this linda uses group 0.
+			Lanes has an internal linda used for timers and <code>lanes.sleep()</code>; this linda uses group 0.
 		</li>
 		<li>
 			IMPORTANT: *all* linda operations are wrapped inside a <code>lua_gc STOP/RESTART</code> pair.
@@ -1479,7 +1479,7 @@ static constexpr lua_CFunction _provideAllocator = +[](lua_State* const L_) {
 </p>
 
 <table border="1" bgcolor="#E0E0FF" cellpadding="10" style="width:50%"><tr><td><pre>
-	true|lanes.cancel_error = h:send([timeout_secs,] slot, ...)
+	true|(nil,[lanes.cancel_error|"timeout"]) = h:send([timeout_secs,] slot, ...)
 </pre></td></tr></table>
 
 <p>
@@ -1694,7 +1694,7 @@ static constexpr lua_CFunction _provideAllocator = +[](lua_State* const L_) {
 </pre></td></tr></table>
 
 <p>
-	Timers are implemented as a lane. They can be enabled by setting "<code><a href="#with_timers">with_timers</a></code>" to <code>true</code> in <a href="#initialization"><code>lanes.configure()</code></a> settings.
+	Timers are implemented as a lane, whose handle is <code>lanes.timer_lane</code>. They can be enabled by setting "<code><a href="#with_timers">with_timers</a></code>" to <code>true</code> in <a href="#initialization"><code>lanes.configure()</code></a> settings.
 </p>
 
 <p>
